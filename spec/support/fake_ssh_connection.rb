@@ -11,7 +11,20 @@ module SSHakeSpecSupport
   # classes and would affect other specs running in the same process.
   class FakeSSHConnection
 
+    Transport = Struct.new(:socket) do
+      def close
+      end
+
+      def shutdown!
+      end
+    end
+    # Set pending_write for a socket that hasn't written everything sent yet
+    Socket = Struct.new(:pending_write) do
+      alias_method :pending_write?, :pending_write
+    end
+
     attr_reader :channels, :options, :logger, :sent
+    attr_accessor :transport
 
     def initialize(remote_steps)
       @remote_steps = remote_steps
@@ -19,6 +32,8 @@ module SSHakeSpecSupport
       @options = {}
       @logger = nil
       @sent = []
+      @transport = Transport.new(Socket.new(false))
+      @shut_down = false
     end
 
     def open_channel(type = 'session', &on_confirm)
@@ -55,6 +70,12 @@ module SSHakeSpecSupport
     end
 
     def shutdown!
+      @shut_down = true
+      @transport.shutdown!
+    end
+
+    def shut_down?
+      @shut_down
     end
 
     # Like Net::SSH, end the input of any open channel and close it, then
@@ -86,6 +107,18 @@ module SSHakeSpecSupport
         buffer.read_long
         request = buffer.read_string if type == Net::SSH::Connection::Constants::CHANNEL_REQUEST
         [type, request]
+      end
+    end
+
+    # The command strings of the exec requests sent to the server
+    def sent_commands
+      @sent.zip(sent_message_types).select { |_, (_, request)| request == 'exec' }.map do |message, _|
+        buffer = Net::SSH::Buffer.new(message.to_s)
+        buffer.read_byte
+        buffer.read_long
+        buffer.read_string
+        buffer.read_bool
+        buffer.read_string
       end
     end
 
