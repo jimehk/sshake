@@ -49,6 +49,141 @@ describe SSHake::Redaction do
       expect(result.encoding).to eq Encoding::UTF_8
     end
 
+    it 'replaces a secret given in a different encoding from the value' do
+      latin1 = Encoding::ISO_8859_1
+      expect(described_class.redact('a päss'.encode(latin1), ['päss'])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss'.encode(latin1), ['päss'.b])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss', ['päss'.encode(latin1)])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss'.b, ['päss'.encode(latin1)])).to eq 'a [FILTERED]'
+      us_ascii = 'päss'.dup.force_encoding(Encoding::US_ASCII)
+      expect(described_class.redact('a päss'.encode(latin1), [us_ascii])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces a secret that only appears once the value is converted to UTF-8' do
+      # Windows-31J has two forms of this character, and encoding gives the other
+      value = "a k\xFA\x4Ay".dup.force_encoding(Encoding::Windows_31J)
+      secret = "k\u2160y"
+      expect(value.encode(Encoding::UTF_8)).to eq "a #{secret}"
+      expect(described_class.redact(value, [secret])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces a secret that holds a replacement character of its own' do
+      secret = "p\u00e4\uFFFDss"
+      value = "a #{secret}".encode(Encoding::UTF8_MAC)
+      expect(described_class.redact(value, [secret.encode(Encoding::GB18030)])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces overlapping secrets whole in another encoding' do
+      value = 'a pässword'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, %w[word pässword])).to eq 'a [FILTERED]'
+    end
+
+    it 'does not replace inside a replacement in another encoding' do
+      value = 'é FILTER'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, %w[FILTER])).to eq 'é [FILTERED]'
+    end
+
+    it 'keeps the bytes of a value that is not valid in its encoding' do
+      value = "\xE9\x01 tok".dup.force_encoding(Encoding::US_ASCII)
+      expect(described_class.redact(value, %w[tok]).b).to eq "\xE9\x01 [FILTERED]".b
+    end
+
+    context 'when converting the value to UTF-8 would change a secret in it' do
+      gbk = Encoding::GBK
+
+      it 'replaces a secret whose first byte would join the character before it' do
+        value = 'curl -u あpassword1'.dup.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[password1])).to eq 'curl -u あ[FILTERED]'
+      end
+
+      it 'replaces a secret whose last byte would join the character after it' do
+        value = 'mysql://user:hunter2あ@host'.dup.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[hunter2あ])).to eq 'mysql://user:[FILTERED]@host'
+      end
+
+      it 'replaces a secret whose last letter would be combined with an accent after it' do
+        value = "echo sample\u0301".dup.force_encoding(Encoding::UTF8_MAC)
+        expect(value.encode(Encoding::UTF_8)).to eq "echo sampl\u00e9"
+        expect(described_class.redact(value, %w[sample])).to eq "echo [FILTERED]\u0301"
+      end
+
+      it 'still replaces a secret that is in the encoding of the value' do
+        value = 'あpassword1 '.b + 'пароль'.encode(gbk).b
+        value.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[password1 пароль])).to eq 'あ[FILTERED] [FILTERED]'
+      end
+    end
+
+    it 'does not replace part of a character in converted text' do
+      # © is the byte \xA9 in ISO-8859-1, and é ends with that byte in UTF-8
+      value = 'café123'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, ['©123'])).to eq 'café123'
+      expect(described_class.redact(value, ['©123'.encode(Encoding::ISO_8859_1)])).to eq 'café123'
+    end
+
+    it 'converts the text around a UTF-8 secret in another encoding' do
+      value = ('echo 日本語 '.encode(Encoding::EUC_JP).b + '秘密'.b).force_encoding(Encoding::EUC_JP)
+      expect(described_class.redact(value, %w[秘密])).to eq 'echo 日本語 [FILTERED]'
+    end
+
+    it 'keeps the text readable when a secret matches the last byte of a character' do
+      # The full-width space ends with the byte of @ in Windows-31J
+      value = "東京\u3000example.com".encode(Encoding::Windows_31J)
+      expect(described_class.redact(value, %w[@example.com])).to eq "東京\uFFFD[FILTERED]"
+    end
+
+    it "replaces a secret's form without carriage returns in another encoding" do
+      # The byte before the \r would join the one after it
+      value = 'あpassword1'.dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, ["あ\rpassword1"])).to eq '[FILTERED]'
+    end
+
+    it 'replaces a secret that is not the same once converted back to UTF-8' do
+      expect('£'.encode(Encoding::CP950).encode(Encoding::UTF_8)).not_to eq '£'
+      expect(described_class.redact('a pa£s'.encode(Encoding::CP950), %w[pa£s])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces every copy of a secret in text with a byte order mark' do
+      { Encoding::UTF_16 => Encoding::UTF_16LE, Encoding::UTF_32 => Encoding::UTF_32BE }.each do |label, encoding|
+        value = "\uFEFFpassword foo password".encode(encoding).force_encoding(label)
+        secret = 'password'.encode(encoding)
+        [secret, secret.b, 'password'].each do |given|
+          expect(described_class.redact(value, [given])).to eq '[FILTERED] foo [FILTERED]'
+        end
+        with_mark = "\uFEFFpassword foo".encode(encoding).b
+        expect(described_class.redact(value, [with_mark])).to eq '[FILTERED] password'
+      end
+    end
+
+    it 'does not match a secret that has a byte order mark where the value has none' do
+      # Matching it would leave the end of the other secret
+      value = 'header:password'.encode(Encoding::UTF_16LE)
+      secrets = ["\uFEFFheader:p", 'password'.encode(Encoding::UTF_16LE)]
+      expect(described_class.redact(value, secrets)).to eq 'header:[FILTERED]'
+    end
+
+    it 'does not leave text that a later conversion would turn into a secret' do
+      # Not valid EUC-JP until the UTF-8 copy of the secret is replaced
+      value = ('秘密'.encode(Encoding::EUC_JP).b + ' 秘密'.b).force_encoding(Encoding::EUC_JP)
+      expect(value).not_to be_valid_encoding
+      expect(SSHake::Text.utf8(described_class.redact(value, %w[秘密]))).to eq '[FILTERED] [FILTERED]'
+    end
+
+    it 'replaces the UTF-8 bytes of a secret in a value labelled with another encoding' do
+      value = 'a päss'.dup.force_encoding(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, ['päss'.encode(Encoding::ISO_8859_1)])).to eq 'a [FILTERED]'
+    end
+
+    it 'gives the same text whichever encoding the secret is in' do
+      first = described_class.redact('café päss'.encode(Encoding::ISO_8859_1), ['päss'])
+      second = described_class.redact('café other'.encode(Encoding::ISO_8859_1), ['other'])
+      expect(first).to eq 'café [FILTERED]'
+      expect(second).to eq first
+    end
+
     it 'returns a new String without changing the given one' do
       value = +'a s3cr3t'
       expect(described_class.redact(value, ['s3cr3t'])).not_to equal value

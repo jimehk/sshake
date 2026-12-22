@@ -125,6 +125,8 @@ SSHake uses the [Klogger](https://github.com/krystal/klogger) gem to handle stru
 
 Note: this is a breaking change between v1 and v2 of SSHake. In v1 the logger was a simple plain Ruby logger.
 
+Logged commands and output are UTF-8 copies. Command output arrives as raw bytes, so each sequence of bytes in it that isn't valid UTF-8, such as Latin-1 output, appears as U+FFFD (`�`). A command string in another encoding, such as ISO-8859-1, is converted to UTF-8. A multibyte character split across two chunks of output also shows as U+FFFD in the log. Only the logged copies are converted: the `stdout` and `stderr` callbacks get the original bytes, and so do `response.stdout` and `response.stderr`, apart from the carriage returns SSHake has always removed from `response.stderr`. If the logger raises while SSHake logs a line, for example because one of the logger's own tags can't be formatted, SSHake reports the error with `warn` and the command carries on. The same happens to a `StandardError` raised into a log call from elsewhere, such as by `Thread#raise` or `Timeout.timeout(5, SomeError)`, as SSHake can't tell it from a logger error. To limit how long a command runs, use the `timeout` option, which SSHake never mistakes for a logger error.
+
 ### Keeping secrets out of logs
 
 When a command carries a secret, pass it to `redact` (`r.redact` in the block, or `:redact` in the hash) and SSHake replaces it with `[FILTERED]` in:
@@ -146,7 +148,7 @@ The secret is not removed from:
 
 When `redact` values are given, the command's output is not logged at all. Output arrives in arbitrary chunks, so a secret split across two chunks could not be matched. `log_output: false` (or `r.dont_log_output`) leaves output out of the log without redacting anything, for commands whose output is sensitive in itself, such as `cat key.pem`.
 
-Only exact values are matched, along with each value's form without carriage returns, since SSHake strips them from stderr. A secret that appears in another form, such as URL-encoded, base64-encoded or wrapped across lines, is not replaced, which matters for the stderr shown in an `ExecutionError` message. SSHake stores the exit signal name as UTF-8 text, so in the `ExecutionError` message and in recordings a value that is not valid UTF-8 is not replaced in the signal name; the log line matches the bytes the server sent. `nil` and empty values are ignored, so an unset secret doesn't redact everything.
+Only exact values are matched, along with each value's form without carriage returns, since SSHake strips them from stderr, and its text in UTF-8, since SSHake converts what it logs and raises to UTF-8. A secret that appears in another form, such as URL-encoded, base64-encoded or wrapped across lines, is not replaced, which matters for the stderr shown in an `ExecutionError` message. SSHake stores the exit signal name as UTF-8 text, with U+FFFD for bytes that aren't valid UTF-8, so in the `ExecutionError` message and in recordings a value that isn't valid UTF-8 is matched in that form; the log line matches the bytes the server sent. `nil` and empty values are ignored, so an unset secret doesn't redact everything.
 
 `ExecutionOptions#redact(string)` returns a copy of a string with the options' redactions replaced, if you log anything about the command yourself.
 

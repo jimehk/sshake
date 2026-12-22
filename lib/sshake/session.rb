@@ -6,6 +6,7 @@ require 'timeout'
 require 'sshake/error'
 require 'sshake/response'
 require 'sshake/base_session'
+require 'sshake/text'
 
 module SSHake
   class Session < BaseSession
@@ -15,6 +16,16 @@ module SSHake
 
     # The mode of the private directory #write_data stages its file in
     STAGING_DIRECTORY_MODE = 0o700
+
+    # Interrupts a command that runs past its timeout under a Fiber scheduler.
+    # Timeout.timeout's default there can be Timeout::Error, a StandardError,
+    # which code that handles its own errors while a command runs, such as
+    # logging or a callback, would take for one of them. Each command uses a
+    # subclass of its own, so that a command run by another command's callback
+    # can't take the other's timeout for its own.
+    class CommandTimeout < Exception # rubocop:disable Lint/InheritException
+    end
+    private_constant :CommandTimeout
 
     # The underlying net/ssh session
     #
@@ -55,7 +66,7 @@ module SSHake
     #
     # @return [void]
     def connect
-      klogger.debug 'Connecting', id: @id, host: @host, user: @user, port: @session_options[:port] || 22
+      log :debug, 'Connecting', id: @id, host: @host, user: @user, port: @session_options[:port] || 22
       @session = Net::SSH.start(@host, user, **@session_options)
       true
     end
@@ -74,12 +85,14 @@ module SSHake
       return false if @session.nil?
 
       begin
-        klogger.debug 'Closing connection', id: @id, host: @host
+        log :debug, 'Closing connection', id: @id, host: @host
         @session.close
-        klogger.debug 'Connection closed', id: @id, host: @host
+        log :debug, 'Connection closed', id: @id, host: @host
       rescue StandardError => e
-        logger.exception(e, 'Connection not closed')
-        nil
+        shutdown_session
+        raise if e.is_a?(Timeout::Error)
+
+        log_error(e, 'Connection not closed')
       end
       @session = nil
       true
@@ -87,13 +100,13 @@ module SSHake
 
     # Kill the underlying connection
     def kill!
-      klogger.debug 'Attemping to shutdown', id: @id, host: @host
+      log :debug, 'Attemping to shutdown', id: @id, host: @host
       @session.shutdown!
-      klogger.debug 'Shutdown success', id: @id, host: @host
+      log :debug, 'Shutdown success', id: @id, host: @host
       @session = nil
     end
 
-    # rubocop:disable Metrics/AbcSize
+    # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
     def execute(commands, options = nil, &block)
       options = create_options(options, block)
       command_to_execute = prepare_commands(commands, options)
@@ -106,13 +119,23 @@ module SSHake
       response.command = log_command
       connect unless connected?
 
-      klogger.group(id: @id, host: @host) do
-        klogger.info 'Executing command', command: log_command, timeout: options.timeout
+      with_log_group(id: @id, host: Text.utf8(@host)) do
+        log :info, 'Executing command', command: log_command, timeout: options.timeout
+        command_timeout = Class.new(CommandTimeout)
 
         begin
           channel = nil
+          # Interrupting a command, such as with an error from a callback,
+          # leaves its channel open, and Net::SSH handles any further output
+          # the next time the session is used. That output is ignored, as a
+          # callback's error would then be logged by #disconnect, or raised by
+          # another command, whatever this command's redactions and log_output
+          # options say. Its input is ended rather than supplied, as the caller
+          # may have closed its file, and a sudo password would start a command
+          # the caller was told had failed.
+          waiting = true
 
-          Timeout.timeout(options.timeout) do
+          Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
             channel = @session.open_channel do |ch|
               response.start_time = Time.now
 
@@ -122,43 +145,52 @@ module SSHake
                 ch.send_data(options.stdin) if options.stdin
 
                 if options.file_to_stream.nil? && options.sudo_password.nil?
-                  klogger.debug 'Sending EOF to channel'
+                  log :debug, 'Sending EOF to channel'
                   ch.eof!
                 end
 
                 ch.on_data do |_, data|
+                  next unless waiting
+
                   response.stdout += data
                   options.stdout&.call(data)
                   log_output_chunk(:stdout, data, options)
                 end
 
                 ch.on_extended_data do |_, _, data|
-                  response.stderr += data.delete("\r")
-                  options.stderr&.call(data)
-                  log_output_chunk(:stderr, data, options)
+                  if waiting
+                    response.stderr += data.delete("\r")
+                    options.stderr&.call(data)
+                    log_output_chunk(:stderr, data, options)
+                  end
                   if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
-                    klogger.debug 'Sending sudo password', length: options.sudo_password.length
+                    next ch.eof! unless waiting
+
+                    log :debug, 'Sending sudo password', length: options.sudo_password.length
                     ch.send_data "#{options.sudo_password}\n"
 
                     if options.file_to_stream.nil?
-                      klogger.debug 'Sending EOF after password'
+                      log :debug, 'Sending EOF after password'
                       ch.eof!
                     end
                   end
                 end
 
                 ch.on_request('exit-status') do |_, data|
+                  next unless waiting
+
                   response.exit_code = data.read_long&.to_i
-                  klogger.info 'Exited', exit_code: response.exit_code
+                  log :info, 'Exited', exit_code: response.exit_code
                 end
 
                 ch.on_request('exit-signal') do |_, data|
-                  handle_exit_signal(response, data, options)
+                  handle_exit_signal(response, data, options) if waiting
                 end
 
                 if options.file_to_stream
                   ch.on_process do |_, data|
                     next if ch.eof?
+                    next ch.eof! unless waiting
 
                     if ch.output.length < 128 * 1024
                       if data = options.file_to_stream.read(1024 * 1024)
@@ -174,20 +206,21 @@ module SSHake
             end
             channel.wait
           end
-        rescue Timeout::Error
-          klogger.debug 'Command timed out'
+        rescue command_timeout, Timeout::Error
+          log :debug, 'Command timed out'
           kill!
           response.timeout!
         else
           warn_if_no_exit_status(response)
         ensure
+          waiting = false
           response.finish_time = Time.now
         end
       end
 
       handle_response(response, options)
     end
-    # rubocop:enable Metrics/AbcSize
+    # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
 
     # Write data to a file on the remote host. The data is uploaded to an
     # owner-only (0o600) file in a new directory that only the SSH user can
@@ -246,6 +279,21 @@ module SSHake
 
     private
 
+    def fiber_scheduler?
+      Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
+    end
+
+    # Close the socket of a connection that couldn't be closed cleanly, before
+    # letting go of it, as nothing can close it after that.
+    def shutdown_session
+      @session.shutdown!
+    rescue StandardError
+      # The connection may already be closed or broken
+      nil
+    ensure
+      @session = nil
+    end
+
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without
     # the "SIG" prefix, core dumped flag, error message and language tag. Short
     # or malformed payloads yield nil fields instead of raising.
@@ -255,35 +303,101 @@ module SSHake
       core_dumped = data.read_bool
       # Redact the original bytes before converting to UTF-8, so a secret that
       # is not valid UTF-8 still matches and the log line stays valid UTF-8.
-      error_message = normalize_remote_text(options.redact(data.read_string))
+      error_message = Text.utf8(options.redact(data.read_string))
 
-      response.exit_signal = normalize_remote_text(signal)
+      response.exit_signal = Text.utf8(signal)
 
-      log_tags = { exit_signal: normalize_remote_text(options.redact(signal)), core_dumped: core_dumped }
+      log_tags = { exit_signal: Text.utf8(options.redact(signal)), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
-      klogger.info 'Exited', **log_tags
+      log :info, 'Exited', **log_tags
     end
 
-    # Remote text may hold bytes that are not valid UTF-8, which would break
-    # JSON log formatters.
-    def normalize_remote_text(text)
-      return nil if text.nil?
+    # Log an error with the fields Klogger#exception uses. Its message may hold
+    # text from the server, such as the reason a server gave for disconnecting.
+    # Frames are converted before joining, as joining strings in different
+    # encodings can raise. Reading the error's fields is guarded too, so this
+    # never raises.
+    def log_error(error, message, **tags)
+      log :error, message,
+          exception: error.class.name,
+          exception_message: error.message,
+          backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n"),
+          **tags
+    rescue StandardError => e
+      warn_log_failure(e)
+    end
 
-      text.dup.force_encoding(Encoding::UTF_8).scrub
+    # Log through klogger without letting logging make the caller fail.
+    # Channel data is binary and may not be valid UTF-8, which log formatters
+    # reject, so the message and String tags are logged as UTF-8 copies.
+    # Callers redact first, so redaction sees the original bytes. Any other
+    # logger error, such as from a formatter, is reported with Kernel.warn, as
+    # Klogger does for its destinations. A command's own timeout is not caught
+    # here, but a StandardError from elsewhere that interrupts the logger, such
+    # as from Thread#raise, can't be told from a logger error. With no logger,
+    # nothing is logged.
+    def log(level, message, **tags)
+      return if klogger.nil?
+
+      tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
+      klogger.public_send(level, Text.utf8(message), **tags)
+    rescue StandardError => e
+      warn_log_failure(e)
+    end
+
+    # Run the block once inside a klogger group, so its log lines carry the
+    # group's tags. If the logger fails to open the group, the block runs
+    # without it. If the logger fails to close the group, the block's work is
+    # kept. Errors from the block itself are raised as usual, even when
+    # closing the group also fails.
+    def with_log_group(**tags)
+      return yield if klogger.nil?
+
+      started = false
+      block_error = nil
+      begin
+        klogger.group(**tags) do
+          started = true
+          begin
+            yield
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            block_error = e
+            raise
+          end
+        end
+      rescue StandardError => e
+        # Only logger errors are handled here; the block's own error is raised.
+        raise if e.equal?(block_error)
+
+        warn_log_failure(e)
+        raise block_error if block_error
+
+        yield unless started
+      end
+    end
+
+    # Best effort: stderr may itself be closed or broken.
+    def warn_log_failure(error)
+      Kernel.warn "SSHake could not log (#{error.class}): #{Text.utf8(error.message)}"
+      nil
+    rescue StandardError
+      nil
     end
 
     def warn_if_no_exit_status(response)
       return unless response.exit_code.nil? && response.exit_signal.nil?
 
-      klogger.warn 'Channel closed without an exit status or signal'
+      log :warn, 'Channel closed without an exit status or signal'
     end
 
     # Output is never logged for a command with redactions, as a secret may be
-    # split across chunks.
+    # split across chunks. The data is converted before the "\r" is removed,
+    # as String#delete raises on invalid UTF-8. Only the logged copy is
+    # converted.
     def log_output_chunk(stream, data, options)
       return unless options.log_output? && options.redactions.empty?
 
-      klogger.debug "[#{stream}] #{data.delete("\r").strip}"
+      log :debug, "[#{stream}] #{Text.utf8(data).delete("\r").strip}"
     end
 
     def upload(file, data)
@@ -298,11 +412,7 @@ module SSHake
       connect unless connected?
       yield @session.sftp
     rescue StandardError => e
-      begin
-        klogger.exception(e, 'Failed to remove temporary file', id: @id, host: @host, path: path)
-      rescue StandardError
-        nil
-      end
+      log_error(e, 'Failed to remove temporary file', id: @id, host: @host, path: path)
     end
 
   end
