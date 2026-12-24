@@ -357,7 +357,9 @@ module SSHake
     # the packet by then, so the callback may use the session itself, and the
     # connection is still sound if an error or a throw ends the callback.
     def run_callback(connection)
-      working = @unsettled.delete(connection)
+      # Read first, as an interruption inside Hash#delete would lose the value
+      working = @unsettled[connection]
+      @unsettled.delete(connection)
       ended = :jump
       result = yield
       ended = nil
@@ -370,8 +372,14 @@ module SSHake
       unfinished = @unsettled[connection]
       @unsettled[connection] = working if working
       @callback_exit = ended
-      # Left by a use of the session in the callback whose cleanup was skipped
-      release(connection) if unfinished
+      if unfinished
+        # Left by a use of the session in the callback whose cleanup was skipped
+        release(connection)
+      elsif working
+        # The callback may have closed the connection and ended its ProxyCommand,
+        # and that process ID could be another process's by now
+        @unsettled[connection] = proxy_command_pid(connection) || true
+      end
     end
 
     # Whether Net::SSH can go on using the connection after a command. Anything

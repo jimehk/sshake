@@ -487,24 +487,32 @@ describe SSHake::Session, 'when a callback uses the session' do
     expect(session.session).to be reconnection
   end
 
-  # The command queued on it would be sent if it were used again
-  it 'never uses a connection that replaced its own and was left without its cleanup' do
-    third_connection = fake.new([fake.exit_status(0)])
-    allow(Net::SSH).to receive(:start).and_return(connection, reconnection, third_connection)
-    reconnection.scripts[0] = [-> (_) { raise interrupt }, fake::CONFIRM, fake::ACCEPT, fake::CLOSE]
-    allow(reconnection.transport).to receive(:close).and_raise(interrupt)
-    callback = proc do
-      session.kill!
-      session.execute('nested')
-    end
-    expect { session.execute('outer', stdout: callback) }.to raise_error(interrupt)
-    expect(reconnection.shut_down?).to be false
-    allow(reconnection.transport).to receive(:close)
+  # The command queued on it would be sent if it were used again. The outer
+  # command's own cleanup differs, depending on what ends that command.
+  {
+    'the interruption ends the outer command' => false,
+    'the outer command then fails on its closed connection' => true
+  }.each do |name, rescued|
+    it "never uses a connection that replaced its own and was left without its cleanup when #{name}" do
+      third_connection = fake.new([fake.exit_status(0)])
+      allow(Net::SSH).to receive(:start).and_return(connection, reconnection, third_connection)
+      reconnection.scripts[0] = [-> (_) { raise interrupt }, fake::CONFIRM, fake::ACCEPT, fake::CLOSE]
+      allow(reconnection.transport).to receive(:close).and_raise(interrupt)
+      callback = proc do
+        session.kill!
+        session.execute('nested')
+      rescue interrupt
+        raise unless rescued
+      end
+      expect { session.execute('outer', stdout: callback) }.to raise_error(rescued ? IOError : interrupt)
+      expect(reconnection.shut_down?).to be false
+      allow(reconnection.transport).to receive(:close)
 
-    expect(session.execute('next').success?).to be true
-    expect(reconnection.shut_down?).to be true
-    expect(reconnection.sent_commands).to be_empty
-    expect(third_connection.sent_commands).to eq ['next']
+      expect(session.execute('next').success?).to be true
+      expect(reconnection.shut_down?).to be true
+      expect(reconnection.sent_commands).to be_empty
+      expect(third_connection.sent_commands).to eq ['next']
+    end
   end
 
   context 'and rescues an interruption of the cleanup of a nested command' do
@@ -645,6 +653,33 @@ describe SSHake::Session, 'when shutting the connection down is interrupted' do
   end
 end
 
+describe SSHake::Session, 'when a callback is interrupted as it starts' do
+  # Ruby can raise an interruption from Hash#delete once the key is gone, which
+  # no other method boundary stands in for
+  it 'still shuts down the connection that #disconnect was closing' do
+    fake = SSHakeSpecSupport::FakeSSHConnection
+    interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+    output = -> (ch) { ch.do_data('output') }
+    connection = fake.new([output, output, fake.exit_status(0)])
+    allow(Net::SSH).to receive(:start).and_return(connection)
+    session = described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: StringIO.new))
+    expect { session.execute('some-command', stdout: proc { raise 'stop' }) }.to raise_error('stop')
+
+    interrupted = false
+    allow(session.instance_variable_get(:@unsettled)).to receive(:delete).and_wrap_original do |original, key|
+      original.call(key)
+      unless interrupted
+        interrupted = true
+        raise interrupt
+      end
+    end
+
+    expect { session.disconnect }.to raise_error(interrupt)
+    expect(connection.shut_down?).to be true
+    expect(session.connected?).to be false
+  end
+end
+
 describe SSHake::Session, '#kill!' do
   it 'does nothing when there is no connection' do
     session = described_class.new('host.example.com', 'user')
@@ -749,6 +784,20 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
 
     expect(response.timeout?).to be true
     expect(session.connected?).to be false
+    expect_process_ended
+  end
+
+  # Its process ID may belong to another process by then
+  it 'does not look for the process again once a callback has killed the connection' do
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+    callback = proc do
+      session.kill!
+      allow(Process).to receive(:wait).and_call_original
+      raise Timeout::Error
+    end
+
+    expect(Timeout.timeout(5) { session.execute('some-command', stdout: callback) }.timeout?).to be true
+    expect(Process).not_to have_received(:wait)
     expect_process_ended
   end
 
