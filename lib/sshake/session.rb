@@ -17,12 +17,21 @@ module SSHake
     # The mode of the private directory #write_data stages its file in
     STAGING_DIRECTORY_MODE = 0o700
 
-    # Interrupts a command that runs past its timeout under a Fiber scheduler.
-    # Timeout.timeout's default there can be Timeout::Error, a StandardError,
-    # which code that handles its own errors while a command runs, such as
-    # logging or a callback, would take for one of them. Each command uses a
-    # subclass of its own, so that a command run by another command's callback
-    # can't take the other's timeout for its own.
+    # How many seconds #disconnect waits for the connection to close
+    DISCONNECT_TIMEOUT = 5
+    private_constant :DISCONNECT_TIMEOUT
+
+    # The errors that closing an already closed or broken connection raises
+    DEAD_CONNECTION_ERRORS = [IOError, SystemCallError, Net::SSH::Exception].freeze
+    private_constant :DEAD_CONNECTION_ERRORS
+
+    # Interrupts a command that runs past its timeout under a Fiber scheduler,
+    # and a #disconnect that takes too long. Timeout.timeout's default there can
+    # be Timeout::Error, a StandardError, which code that handles its own errors
+    # while a command runs, such as logging or a callback, would take for one of
+    # them. #disconnect also has to tell its own limit from a caller's timeout.
+    # Each use has a subclass of its own, so that a command run by another
+    # command's callback can't take the other's timeout for its own.
     class CommandTimeout < Exception # rubocop:disable Lint/InheritException
     end
     private_constant :CommandTimeout
@@ -46,6 +55,13 @@ module SSHake
       @user = user
       @session_options = options
       @session_options.delete(:klogger)
+      # The connection Net::SSH is working on, or that an interruption left
+      # without its cleanup finished. It is nil while the session is idle, and
+      # while one of our callbacks runs, as a callback may use the session.
+      @unsettled = nil
+      # How the last callback ended: nil if it returned, the exception it
+      # raised, or :jump if something else ended it, such as a throw
+      @callback_exit = nil
     end
 
     # Return the username for the connection
@@ -78,34 +94,24 @@ module SSHake
       !@session.nil?
     end
 
-    # Disconnect the underlying SSH connection
+    # Disconnect the underlying SSH connection. Waits at most 5 seconds for it
+    # to close, then shuts it down.
     #
     # @return [void]
     def disconnect
-      return false if @session.nil?
+      unsettled = !@unsettled.nil?
+      release(@unsettled) if unsettled
+      return unsettled if @session.nil?
 
-      begin
-        log :debug, 'Closing connection', id: @id, host: @host
-        @session.close
-        log :debug, 'Connection closed', id: @id, host: @host
-      rescue StandardError => e
-        shutdown_session
-        raise if e.is_a?(Timeout::Error)
-
-        log_error(e, 'Connection not closed')
-      end
-      @session = nil
+      close_connection(@session)
       true
     end
 
     # Kill the underlying connection, if there is one
     def kill!
-      return if @session.nil?
-
-      log :debug, 'Attemping to shutdown', id: @id, host: @host
-      @session.shutdown!
-      log :debug, 'Shutdown success', id: @id, host: @host
-      @session = nil
+      # They differ when #connect replaced a connection that was never released
+      [@unsettled, @session].compact.uniq.each { |connection| shut_down_and_log(connection) }
+      @unsettled = nil
     end
 
     # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
@@ -119,7 +125,7 @@ module SSHake
       # Execute the command
       response = Response.new
       response.command = log_command
-      connect unless connected?
+      connection = usable_connection
 
       with_log_group(id: @id, host: Text.utf8(@host)) do
         log :info, 'Executing command', command: log_command, timeout: options.timeout
@@ -132,24 +138,34 @@ module SSHake
           exec_request = nil
           # Whether Net::SSH has been given any of the command's input
           input_given = false
-          # Interrupting a command after its exec request was sent, such as with
-          # an error from a callback, leaves its channel open, and Net::SSH
-          # handles the server's reply and any further output the next time the
-          # session is used. That output is ignored, as a callback's error would
-          # then be logged by #disconnect, or raised by another command, whatever
-          # this command's redactions and log_output options say. No more input
-          # is supplied either, as it could make a command the caller was told
-          # had failed do its work, and #end_input has already ended it.
+          # An error from a callback ends a command with its channel open and
+          # its connection kept, and Net::SSH handles any further output, and
+          # the server's reply to the exec request if that is still to come,
+          # the next time the session is used. All of that is ignored, as a
+          # callback's error would then be logged by #disconnect, or raised by
+          # another command, whatever this command's redactions and log_output
+          # options say. No more input is supplied either, as it could make a
+          # command the caller was told had failed do its work, and #end_input
+          # has already ended it.
           waiting = true
+          # How the wait for the command ended: nil if it returned, :timeout,
+          # the exception that ended it, or :jump, as for @callback_exit
+          ended = :jump
+          @callback_exit = nil
+          @unsettled = connection
 
           Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
-            channel = @session.open_channel do |ch|
+            channel = connection.open_channel do |ch|
               response.start_time = Time.now
 
-              channel.exec(command_to_execute) do |_, success|
+              add_callback(channel, :exec, command_to_execute) do |_, success|
                 exec_request = :answered
+                unless waiting
+                  # The command will never run, so nothing else ends its channel
+                  ch.close unless success
+                  next
+                end
                 raise "Command \"#{log_command}\" was unable to execute" unless success
-                next unless waiting
 
                 if options.stdin
                   input_given = true
@@ -161,7 +177,7 @@ module SSHake
                   ch.eof!
                 end
 
-                ch.on_data do |_, data|
+                add_callback(ch, :on_data) do |_, data|
                   next unless waiting
 
                   response.stdout += data
@@ -169,7 +185,7 @@ module SSHake
                   log_output_chunk(:stdout, data, options)
                 end
 
-                ch.on_extended_data do |_, _, data|
+                add_callback(ch, :on_extended_data) do |_, _, data|
                   next unless waiting
 
                   response.stderr += data.delete("\r")
@@ -187,19 +203,19 @@ module SSHake
                   end
                 end
 
-                ch.on_request('exit-status') do |_, data|
+                add_callback(ch, :on_request, 'exit-status') do |_, data|
                   next unless waiting
 
                   response.exit_code = data.read_long&.to_i
                   log :info, 'Exited', exit_code: response.exit_code
                 end
 
-                ch.on_request('exit-signal') do |_, data|
+                add_callback(ch, :on_request, 'exit-signal') do |_, data|
                   handle_exit_signal(response, data, options) if waiting
                 end
 
                 if options.file_to_stream
-                  ch.on_process do |_, data|
+                  add_callback(ch, :on_process) do |_, data|
                     next if ch.eof? || !waiting
 
                     if ch.output.length < 128 * 1024
@@ -217,18 +233,30 @@ module SSHake
               exec_request = :queued
             end
             channel.wait
+            ended = nil
           end
         rescue command_timeout, Timeout::Error
+          ended = :timeout
           log :debug, 'Command timed out'
-          kill!
           response.timeout!
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          ended = e
+          raise
         else
           warn_if_no_exit_status(response)
         ensure
           waiting = false
-          end_input(channel)
-          shutdown_session if unsent?(channel, exec_request, input_given)
+          if ended == :timeout
+            shut_down_and_log(connection)
+          elsif sound?(channel, ended)
+            end_input(channel)
+            shut_down(connection) if unsent?(connection, channel, exec_request, input_given)
+          else
+            shut_down(connection)
+          end
           response.finish_time = Time.now
+          # Last, so that an interruption of this cleanup leaves it set
+          @unsettled = nil
         end
       end
 
@@ -248,7 +276,8 @@ module SSHake
     def write_data(path, data, options = nil, &block)
       options = create_options(options, block)
       validate_file_mode(options.file_mode)
-      connect unless connected?
+      # A copy, and made first so that a bad argument fails before connecting
+      data = data.dup.force_encoding('BINARY')
 
       staging_dir = "/tmp/sshake-tmp-#{SecureRandom.hex(32)}"
       # A random name, so mv into an existing directory never replaces a file
@@ -256,24 +285,29 @@ module SSHake
       created = nil
       moved = false
       begin
-        # The server may create the directory even if the mkdir then fails or
-        # is interrupted, and rmdir only removes it while it is empty
-        created = :directory
-        @session.sftp.mkdir!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
-        # The server's umask applies to the mkdir and the open, and can only
-        # narrow their modes, so set each one exactly before relying on it
-        @session.sftp.setstat!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
-        # The server may create the file even if the open then fails or is
-        # interrupted, and nothing else can be in the private directory
-        created = :file
-        @session.sftp.file.open(staged_file, TEMPORARY_FILE_FLAGS, DEFAULT_FILE_MODE) { |f| upload(f, data) }
-        @session.sftp.setstat!(staged_file, permissions: options.file_mode || DEFAULT_FILE_MODE)
+        with_sftp do |sftp|
+          # The server may create the directory even if the mkdir then fails or
+          # is interrupted, and rmdir only removes it while it is empty
+          created = :directory
+          sftp.mkdir!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
+          # The server's umask applies to the mkdir and the open, and can only
+          # narrow their modes, so set each one exactly before relying on it
+          sftp.setstat!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
+          # The server may create the file even if the open then fails or is
+          # interrupted, and nothing else can be in the private directory
+          created = :file
+          upload(sftp, staged_file, data)
+          sftp.setstat!(staged_file, permissions: options.file_mode || DEFAULT_FILE_MODE)
+        end
         moved = execute("mv #{staged_file} #{path}", options).success?
       ensure
         # Runs for any exception, including Interrupt, so nothing is left in
         # /tmp
-        remove_staged_path(staged_file) { |sftp| sftp.remove!(staged_file) } if created == :file && !moved
-        remove_staged_path(staging_dir) { |sftp| sftp.rmdir!(staging_dir) } if created
+        reachable = true
+        if created == :file && !moved
+          reachable = remove_staged_path(staged_file) { |sftp| sftp.remove!(staged_file) }
+        end
+        remove_staged_path(staging_dir) { |sftp| sftp.rmdir!(staging_dir) } if created && reachable
       end
     end
 
@@ -297,6 +331,56 @@ module SSHake
       Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
     end
 
+    # The connection to use next. One that an interruption left without its
+    # cleanup finished may be broken, or still have a command or its input
+    # queued, so it is released first and replaced.
+    def usable_connection
+      release(@unsettled) unless @unsettled.nil?
+      connect unless connected?
+      @session
+    end
+
+    # Register a callback on a channel, or give it to a method that takes one
+    def add_callback(channel, method, *args, &block)
+      channel.public_send(method, *args) { |*given| run_callback { block.call(*given) } }
+    end
+
+    # Run one of our callbacks, and note how it ends. Net::SSH has finished with
+    # the packet by then, so the callback may use the session itself, and the
+    # connection is still sound if an error or a throw ends the callback.
+    def run_callback
+      working = @unsettled
+      @unsettled = nil
+      ended = :jump
+      result = yield
+      ended = nil
+      result
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      ended = e
+      raise
+    ensure
+      # First, and only plain assignments, so that nothing can interrupt them
+      unfinished = @unsettled
+      @unsettled = working
+      @callback_exit = ended
+      # Left by a use of the session in the callback whose cleanup was skipped
+      release(unfinished, working) if unfinished
+    end
+
+    # Whether Net::SSH can go on using the connection after a command. Anything
+    # that interrupts Net::SSH itself may stop it halfway through a packet. An
+    # error is only known to come from a callback if it is the one that ended
+    # the last callback, as Net::SSH may swallow a callback's error and go on.
+    # It does so for StopIteration, and the wait then returns early.
+    def sound?(channel, ended)
+      case ended
+      when nil then !channel.active?
+      # Raised once Net::SSH has removed the channel the server refused
+      when Net::SSH::ChannelOpenFailed then true
+      else ended.equal?(@callback_exit)
+      end
+    end
+
     # End the input of a command that ended with its channel still open, and
     # discard what Net::SSH hasn't sent of it, which it would otherwise send the
     # next time the session is used. The remote command gets the end of its input
@@ -314,40 +398,135 @@ module SSHake
     # shut down instead. A request not queued yet never will be if its channel is
     # no longer active, such as when the server refused to open it. Input can't
     # do anything once the channel is no longer active.
-    def unsent?(channel, exec_request, input_given)
-      return false if @session.nil?
-
+    def unsent?(connection, channel, exec_request, input_given)
       case exec_request
-      when :queued then @session.transport.socket.pending_write?
-      when :answered then input_given && channel.active? && @session.transport.socket.pending_write?
+      when :queued then connection.transport.socket.pending_write?
+      when :answered then input_given && channel.active? && connection.transport.socket.pending_write?
       else channel.nil? || channel.active?
+      end
+    end
+
+    # Close a connection cleanly, or shut it down if that fails, takes too long
+    # or is interrupted. A caller's own timeout still reaches the caller.
+    def close_connection(connection)
+      timeout = Class.new(CommandTimeout)
+      reaping_proxy_command(connection) do
+        @unsettled = connection
+        log :debug, 'Closing connection', id: @id, host: @host
+        Timeout.timeout(DISCONNECT_TIMEOUT, timeout) { connection.close }
+        let_go_of(connection)
+        @unsettled = nil
+        log :debug, 'Connection closed', id: @id, host: @host
+      rescue timeout
+        log :warn, 'Connection not closed in time, shutting it down', id: @id, host: @host
+        release(connection)
+      rescue StandardError => e
+        release(connection)
+        raise if e.is_a?(Timeout::Error)
+
+        log_error(e, 'Connection not closed')
+      ensure
+        # Interrupted, by an exception that isn't rescued above or by a throw
+        unless @unsettled.nil?
+          shut_down(connection)
+          @unsettled = nil
+        end
+      end
+    end
+
+    # Shut a connection down and carry on without it, with the given connection
+    # as the unsettled one. Raises an error that the connection itself didn't
+    # cause, such as a caller's timeout, so that the caller doesn't carry on
+    # after its deadline.
+    def release(connection, unsettled = nil)
+      error = shut_down(connection)
+      @unsettled = unsettled
+      raise error unless error.nil? || dead_connection_error?(error)
+    end
+
+    # Shut a connection down, logging an error instead of raising it
+    def shut_down_and_log(connection)
+      log :debug, 'Attemping to shutdown', id: @id, host: @host
+      error = shut_down(connection)
+      if error
+        log_error(error, 'Shutdown failed', id: @id, host: @host)
+      else
+        log :debug, 'Shutdown success', id: @id, host: @host
       end
     end
 
     # Close the socket of a connection that can't be closed cleanly, before
     # letting go of it, as nothing can close it after that. Nothing still queued
-    # is sent.
-    def shutdown_session
-      begin
-        terminate_proxy_command(@session.transport.socket)
-        @session.transport.close
-      ensure
-        @session.shutdown!
+    # is sent. A StandardError doesn't stop this, and is returned. The connection
+    # is left marked as unsettled for the caller to clear, so that if this is
+    # interrupted, the next use of the session finishes it.
+    def shut_down(connection)
+      @unsettled = connection
+      errors = []
+      reaping_proxy_command(connection) do
+        errors << error_from { close_socket(connection) { connection.transport.close } }
+        errors << error_from { close_socket(connection) { connection.shutdown! } }
       end
-    rescue StandardError
-      # The connection may already be closed or broken
-      nil
-    ensure
-      @session = nil
+      let_go_of(connection)
+      errors.compact!
+      errors.find { |error| !dead_connection_error?(error) } || errors.first
     end
 
-    # End the process of a ProxyCommand. Closing its pipe waits for it to exit,
-    # which it may not do by itself while the server isn't responding.
-    def terminate_proxy_command(socket)
-      pid = socket.pid if socket.respond_to?(:pid)
-      Process.kill('TERM', pid) if pid
-    rescue IOError, SystemCallError
-      # The pipe is already closed, or the process has already exited
+    # A callback may have replaced the connection with another one by now
+    def let_go_of(connection)
+      @session = nil if connection.equal?(@session)
+    end
+
+    def error_from
+      yield
+      nil
+    rescue StandardError => e
+      e
+    end
+
+    def dead_connection_error?(error)
+      DEAD_CONNECTION_ERRORS.any? { |type| error.is_a?(type) }
+    end
+
+    # Closing a ProxyCommand's pipe waits for its process to exit, which it may
+    # not do by itself while the server isn't responding, so end it first
+    def close_socket(connection)
+      pid = proxy_command_pid(connection)
+      begin
+        Process.kill('TERM', pid) if pid
+      rescue SystemCallError
+        # The process has already exited
+        nil
+      end
+      yield
+    end
+
+    # The process of a ProxyCommand, or nil without one or once its pipe is
+    # closed
+    def proxy_command_pid(connection)
+      socket = connection.transport.socket
+      socket.pid if socket.respond_to?(:pid)
+    rescue IOError
+      nil
+    end
+
+    # Run a block that closes the connection, and don't leave the process of its
+    # ProxyCommand behind. If the wait for that process is interrupted, Ruby has
+    # already marked the pipe as closed, and no longer tells its process ID.
+    def reaping_proxy_command(connection)
+      pid = proxy_command_pid(connection)
+      yield
+    ensure
+      reap_proxy_command(pid) if pid && connection.transport.socket.closed?
+    end
+
+    def reap_proxy_command(pid)
+      return unless Process.wait(pid, Process::WNOHANG).nil?
+
+      Process.kill('TERM', pid)
+      Process.detach(pid)
+    rescue SystemCallError
+      # It has already exited, and closing the pipe waited for it
       nil
     end
 
@@ -457,19 +636,53 @@ module SSHake
       log :debug, "[#{stream}] #{Text.utf8(data).delete("\r").strip}"
     end
 
-    def upload(file, data)
-      d = data.dup.force_encoding('BINARY')
-      file.write(d.slice!(0, 1024)) until d.empty?
+    # Run SFTP requests, and shut the connection down unless the server answered
+    # them all, as Net::SSH may have been interrupted halfway through a packet
+    def with_sftp
+      connection = usable_connection
+      begin
+        answered = false
+        @unsettled = connection
+        result = yield connection.sftp
+        answered = true
+        result
+      rescue Net::SFTP::StatusException, Net::SSH::ChannelOpenFailed
+        # Both are the server's answer
+        answered = true
+        raise
+      ensure
+        shut_down(connection) unless answered
+        @unsettled = nil
+      end
+    end
+
+    # Opened without a block, as that would also send a request to close the
+    # file after an interruption, when the connection may be broken
+    def upload(sftp, path, data)
+      file = sftp.file.open(path, TEMPORARY_FILE_FLAGS, DEFAULT_FILE_MODE)
+      begin
+        file.write(data.slice!(0, 1024)) until data.empty?
+      rescue Net::SFTP::StatusException
+        file.close
+        raise
+      end
+      file.close
     end
 
     # Best-effort removal which never raises, so the caller can report the
-    # original failure. A timed out command kills the connection, so reconnect
-    # first if needed.
-    def remove_staged_path(path)
-      connect unless connected?
-      yield @session.sftp
+    # original failure. A timed out command or an interruption closes the
+    # connection, so this reconnects first if needed.
+    #
+    # @return [Boolean] whether there was a connection to use
+    def remove_staged_path(path, &block)
+      reachable = false
+      usable_connection
+      reachable = true
+      with_sftp(&block)
+      true
     rescue StandardError => e
       log_error(e, 'Failed to remove temporary file', id: @id, host: @host, path: path)
+      reachable
     end
 
   end

@@ -78,7 +78,8 @@ result = session.execute("whoami", execution_options)
 # server by running connect.
 session.connect
 
-# You should disconnect when you're finished
+# You should disconnect when you're finished. This waits at most
+# 5 seconds for the connection to close, then shuts it down.
 session.disconnect
 
 # You can, if you wish, provide a series of sudo passwords to
@@ -110,6 +111,12 @@ session.write_data("/etc/example", "my example data") do |r|
   r.file_mode 0o644
 end
 ```
+
+### Interruptions and threads
+
+If something outside SSHake interrupts a command or `write_data`, such as your own `Timeout.timeout` around the call, SSHake may close the connection, as it can't know whether the connection is still usable. The next command then connects again. Code that uses `session.session` directly, such as for port forwarding, loses that connection. An error raised by a `stdout` or `stderr` callback doesn't normally close it.
+
+A callback can run another command on the same session. Otherwise, use a session for one thing at a time: overlapping use of one session from several threads or fibers isn't supported. Give each its own session instead.
 
 ## Installation
 
