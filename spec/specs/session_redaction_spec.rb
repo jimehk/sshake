@@ -88,12 +88,11 @@ module SessionRedactionSpec
 
     Transport = Struct.new(:socket)
 
-    attr_reader :transport, :properties
+    attr_reader :transport
 
     def initialize(channels)
       @channels = channels.dup
       @transport = Transport.new
-      @properties = {}
     end
 
     def open_channel(&block)

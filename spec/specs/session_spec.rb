@@ -198,8 +198,7 @@ describe SSHake::Session, '#write_data without a server' do
 
   def ssh_connection(sftp_double)
     transport = instance_double(Net::SSH::Transport::Session, socket: nil, close: nil)
-    instance_double(Net::SSH::Connection::Session, sftp: sftp_double, transport: transport, shutdown!: nil,
-                                                   properties: {})
+    instance_double(Net::SSH::Connection::Session, sftp: sftp_double, transport: transport, shutdown!: nil)
   end
 
   def record_sftp_calls(sftp_double, *methods)

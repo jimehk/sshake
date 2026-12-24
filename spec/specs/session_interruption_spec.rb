@@ -653,27 +653,6 @@ describe SSHake::Session, 'when shutting the connection down is interrupted' do
   end
 end
 
-describe SSHake::Session, 'on a direct connection' do
-  # Net::SSH copies the properties it is given, with their default value. A
-  # signal to process 0 would go to every process in this one's group.
-  it 'never signals a process, whatever the default value of its properties' do
-    fake = SSHakeSpecSupport::FakeSSHConnection
-    connection = fake.new([])
-    connection.properties = Hash.new(0)
-    connection.transport = fake::Transport.new(StringIO.new.tap(&:close))
-    allow(Net::SSH).to receive(:start).and_return(connection)
-    # Not passed on, so that a failure can't signal anything
-    [:wait, :kill, :detach].each { |method| allow(Process).to receive(method) }
-    session = described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: StringIO.new))
-    session.connect
-    session.kill!
-
-    [:wait, :kill, :detach].each { |method| expect(Process).not_to have_received(method) }
-    expect(connection.shut_down?).to be true
-    expect(session.connected?).to be false
-  end
-end
-
 describe SSHake::Session, 'when a callback is interrupted as it starts' do
   # Ruby can raise an interruption from Hash#delete once the key is gone, which
   # no other method boundary stands in for
@@ -839,6 +818,58 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
       expect(Process).not_to have_received(:wait)
       expect(session.connected?).to be false
     end
+  end
+
+  it 'does not look for the process again when the end of a callback that disconnected is interrupted' do
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+    allow(connection).to receive(:close) { proxy.close }
+    callback = proc do
+      Process.kill('TERM', @pid)
+      session.disconnect
+      expect { Process.wait(@pid) }.to raise_error(Errno::ECHILD)
+      allow(Process).to receive(:wait).and_call_original
+      allow(session).to receive(:proxy_command_pid) do
+        allow(session).to receive(:proxy_command_pid).and_call_original
+        raise interrupt
+      end
+    end
+
+    expect { session.execute('some-command', stdout: callback) }.to raise_error(interrupt)
+    expect(Process).not_to have_received(:wait)
+    expect(session.connected?).to be false
+  end
+
+  it 'ends the process when the end of a callback and then the wait for the process are interrupted' do
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+    allow(connection.transport).to receive(:close) { proxy.close }
+    callback = proc do
+      allow(session).to receive(:proxy_command_pid) do
+        allow(session).to receive(:proxy_command_pid).and_call_original
+        # Ruby has marked the pipe as closed by then, and waits for the process
+        allow(proxy).to receive(:close).and_wrap_original do |close|
+          Timeout.timeout(0.05, interrupt) { close.call }
+        end
+        raise interrupt
+      end
+    end
+
+    Timeout.timeout(5) { expect { session.execute('some-command', stdout: callback) }.to raise_error(interrupt) }
+    expect_process_ended
+  end
+
+  it 'ends the process when a callback rescues interruptions of the whole cleanup of its own use' do
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+    allow(connection.transport).to receive(:close) { Timeout.timeout(0.05, interrupt) { proxy.close } }
+    # Nothing ends the process before its pipe is closed
+    allow(session).to receive(:close_socket).and_yield
+    callback = proc do
+      allow(session).to receive(:reap_proxy_command).and_raise(interrupt)
+      expect { session.kill! }.to raise_error(interrupt)
+      allow(session).to receive(:reap_proxy_command).and_call_original
+    end
+
+    Timeout.timeout(5) { expect { session.execute('some-command', stdout: callback) }.to raise_error(IOError) }
+    expect_process_ended
   end
 
   # As when the server closes the connection right after the command

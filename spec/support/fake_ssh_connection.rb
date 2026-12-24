@@ -37,10 +37,9 @@ module SSHakeSpecSupport
     end
 
     attr_reader :channels, :options, :logger, :sent, :scripts
-    attr_accessor :transport, :sftp, :properties
+    attr_accessor :transport, :sftp
 
     def initialize(remote_steps)
-      @properties = {}
       @remote_steps = remote_steps
       @scripts = {}
       @steps = []

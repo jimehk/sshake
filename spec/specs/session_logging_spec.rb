@@ -458,8 +458,7 @@ describe SSHake::Session, '#disconnect' do
   end
 
   def connect_with_close_error(error)
-    @connection = double('Net::SSH session', shutdown!: nil, properties: {},
-                                             transport: double('transport', socket: nil, close: nil))
+    @connection = double('Net::SSH session', shutdown!: nil, transport: double('transport', socket: nil, close: nil))
     allow(@connection).to receive(:close).and_raise(error) if error
     allow(Net::SSH).to receive(:start).and_return(@connection)
     session.connect
