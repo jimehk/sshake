@@ -239,6 +239,17 @@ describe SSHake::Session, 'when a command is interrupted' do
       expect(connection.shut_down?).to be true
       expect(session.connected?).to be false
     end
+
+    it 'shuts the connection down when a throw comes out of Net::SSH in the command after one its callback ended' do
+      catch(:done) { session.execute('first-command', stdout: proc { throw :done }) }
+      expect_connection_kept
+      # Before the server's answer, which would run another callback
+      connection.scripts[1] = [fake::CONFIRM, -> (_) { throw :done }]
+      catch(:done) { session.execute('second-command') }
+
+      expect(connection.shut_down?).to be true
+      expect(session.connected?).to be false
+    end
   end
 
   context 'again before its cleanup has finished' do
@@ -306,11 +317,24 @@ describe SSHake::Session, 'when a command is interrupted' do
       expect(reconnection.sent_commands).to eq ['third-command']
     end
 
-    it 'runs the next command when the connection turns out to be closed already' do
-      interrupt_cleanup(:end_input)
-      allow(connection.transport).to receive(:close).and_raise(IOError, 'closed stream')
+    # Zlib::Error is what a compressed connection can raise
+    [IOError, Zlib::Error].each do |error|
+      it "runs the next command when closing the connection again raises #{error}" do
+        interrupt_cleanup(:end_input)
+        allow(connection.transport).to receive(:close).and_raise(error)
 
-      expect(session.execute('second-command').success?).to be true
+        expect(session.execute('second-command').success?).to be true
+        expect(reconnection.sent_commands).to eq ['second-command']
+      end
+    end
+
+    it 'disconnects, and logs the error, when shutting the connection down raises' do
+      interrupt_cleanup(:end_input)
+      allow(connection.transport).to receive(:close).and_raise('shutdown failed')
+
+      expect(session.disconnect).to be true
+      expect(session.connected?).to be false
+      expect(log.string).to include 'shutdown failed'
     end
 
     it 'kills the connection as well as one that replaced it' do
@@ -441,6 +465,48 @@ describe SSHake::Session, 'when a callback uses the session' do
     expect(session.session).to be reconnection
   end
 
+  it 'shuts the connection down when a throw comes out of Net::SSH after the callback caught a nested one' do
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }, -> (_) { throw :outer }]
+    connection.scripts[1] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+    callback = proc { catch(:nested) { session.execute('nested', stdout: proc { throw :nested }) } }
+    catch(:outer) { session.execute('outer', stdout: callback) }
+
+    expect(connection.sent_commands).to eq %w[outer nested]
+    expect(connection.shut_down?).to be true
+    expect(session.connected?).to be false
+  end
+
+  it 'does not keep the connection when writing data in the callback is interrupted' do
+    connection.sftp = instance_double(Net::SFTP::Session, rmdir!: nil)
+    allow(connection.sftp).to receive(:mkdir!).and_raise(interrupt)
+    reconnection.sftp = instance_double(Net::SFTP::Session, rmdir!: nil)
+
+    expect { session.execute('outer', stdout: proc { session.write_data('/etc/example', 'data') }) }
+      .to raise_error(interrupt)
+    expect(connection.shut_down?).to be true
+    expect(session.session).to be reconnection
+  end
+
+  # The command queued on it would be sent if it were used again
+  it 'never uses a connection that replaced its own and was left without its cleanup' do
+    third_connection = fake.new([fake.exit_status(0)])
+    allow(Net::SSH).to receive(:start).and_return(connection, reconnection, third_connection)
+    reconnection.scripts[0] = [-> (_) { raise interrupt }, fake::CONFIRM, fake::ACCEPT, fake::CLOSE]
+    allow(reconnection.transport).to receive(:close).and_raise(interrupt)
+    callback = proc do
+      session.kill!
+      session.execute('nested')
+    end
+    expect { session.execute('outer', stdout: callback) }.to raise_error(interrupt)
+    expect(reconnection.shut_down?).to be false
+    allow(reconnection.transport).to receive(:close)
+
+    expect(session.execute('next').success?).to be true
+    expect(reconnection.shut_down?).to be true
+    expect(reconnection.sent_commands).to be_empty
+    expect(third_connection.sent_commands).to eq ['next']
+  end
+
   context 'and rescues an interruption of the cleanup of a nested command' do
     let(:callback) do
       nested_callback = proc do
@@ -527,6 +593,55 @@ describe SSHake::Session, 'when a command given input completes with writes stil
     expect(connection.sent_input).to eq 'script'
     expect(connection.shut_down?).to be false
     expect(session.session).to be connection
+  end
+end
+
+describe SSHake::Session, 'when shutting the connection down is interrupted' do
+  let(:fake) { SSHakeSpecSupport::FakeSSHConnection }
+  let(:interrupt) { Class.new(Exception) } # rubocop:disable Lint/InheritException
+  let(:klogger) { Klogger.new(:ssh, destination: StringIO.new) }
+  let(:session) { described_class.new('host.example.com', 'user', klogger: klogger) }
+  let(:connection) { fake.new([fake.exit_status(0)]) }
+  let(:reconnection) { fake.new([fake.exit_status(0)]) }
+
+  before { allow(Net::SSH).to receive(:start).and_return(connection, reconnection) }
+
+  # Interrupt the next thing done with the transport, once
+  def interrupt_transport
+    interrupted = false
+    allow(connection).to receive(:transport).and_wrap_original do |original|
+      unless interrupted
+        interrupted = true
+        raise interrupt
+      end
+
+      original.call
+    end
+  end
+
+  it 'finishes it before it removes what an interrupted write staged' do
+    connection.sftp = instance_double(Net::SFTP::Session, rmdir!: nil)
+    allow(connection.sftp).to receive(:mkdir!) do
+      interrupt_transport
+      raise 'interrupted'
+    end
+    reconnection.sftp = instance_double(Net::SFTP::Session, rmdir!: nil)
+
+    expect { session.write_data('/etc/example', 'data') }.to raise_error(interrupt)
+    expect(connection.shut_down?).to be true
+    expect(reconnection.sftp).to have_received(:rmdir!).once
+  end
+
+  it 'runs the next command on a new connection after #kill!' do
+    session.connect
+    allow(connection.transport).to receive(:close).and_raise(interrupt)
+    expect { session.kill! }.to raise_error(interrupt)
+    expect(connection.shut_down?).to be false
+    allow(connection.transport).to receive(:close)
+
+    expect(session.execute('next').success?).to be true
+    expect(connection.shut_down?).to be true
+    expect(reconnection.sent_commands).to eq ['next']
   end
 end
 
@@ -620,6 +735,16 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
   end
 
   it 'ends the process when a command times out' do
+    response = Timeout.timeout(5) { session.execute('some-command', timeout: 0.05) }
+
+    expect(response.timeout?).to be true
+    expect(session.connected?).to be false
+    expect_process_ended
+  end
+
+  # Net::SSH closes the pipe itself once the process has closed its output
+  it 'ends the process when a command times out while Net::SSH waits for the process' do
+    connection.scripts[0] = [-> (_) { proxy.close }]
     response = Timeout.timeout(5) { session.execute('some-command', timeout: 0.05) }
 
     expect(response.timeout?).to be true

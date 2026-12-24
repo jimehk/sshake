@@ -482,6 +482,15 @@ describe SSHake::Session, '#disconnect' do
     )
   end
 
+  it 'does not shut down a connection that closes' do
+    connect_with_close_error(nil)
+    allow(@connection).to receive(:close)
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+    expect(@connection).not_to have_received(:shutdown!)
+  end
+
   it "raises a caller's timeout that arrives while closing, after shutting the connection down" do
     connect_with_close_error(Timeout::Error)
 
@@ -543,6 +552,33 @@ describe SSHake::Session, '#disconnect' do
     allow(@connection).to receive(:shutdown!).and_raise(IOError, 'closed stream')
 
     expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+  end
+
+  it "raises a caller's timeout that ended the closing even when the shutdown raises another error" do
+    connect_with_close_error(Timeout::Error)
+    allow(@connection).to receive(:shutdown!).and_raise('shutdown failed')
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
+    expect(session.connected?).to be false
+    expect(log.string).to include 'shutdown failed'
+  end
+
+  it 'logs an error that shutting the connection down raises' do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection).to receive(:shutdown!).and_raise('shutdown failed')
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+    expect(log.string).to include 'shutdown failed'
+  end
+
+  it "raises a caller's timeout that arrives after another error in the shutdown" do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection.transport).to receive(:close).and_raise('shutdown failed')
+    allow(@connection).to receive(:shutdown!).and_raise(Timeout::Error)
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
     expect(session.connected?).to be false
   end
 end

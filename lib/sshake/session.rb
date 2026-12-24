@@ -3,6 +3,7 @@
 require 'net/ssh'
 require 'net/sftp'
 require 'timeout'
+require 'zlib'
 require 'sshake/error'
 require 'sshake/response'
 require 'sshake/base_session'
@@ -21,8 +22,9 @@ module SSHake
     DISCONNECT_TIMEOUT = 5
     private_constant :DISCONNECT_TIMEOUT
 
-    # The errors that closing an already closed or broken connection raises
-    DEAD_CONNECTION_ERRORS = [IOError, SystemCallError, Net::SSH::Exception].freeze
+    # The errors that closing an already closed or broken connection raises.
+    # Net::SSH may close the streams of a compressed connection twice.
+    DEAD_CONNECTION_ERRORS = [IOError, SystemCallError, Net::SSH::Exception, Zlib::Error].freeze
     private_constant :DEAD_CONNECTION_ERRORS
 
     # Interrupts a command that runs past its timeout under a Fiber scheduler,
@@ -55,10 +57,11 @@ module SSHake
       @user = user
       @session_options = options
       @session_options.delete(:klogger)
-      # The connection Net::SSH is working on, or that an interruption left
-      # without its cleanup finished. It is nil while the session is idle, and
-      # while one of our callbacks runs, as a callback may use the session.
-      @unsettled = nil
+      # The connections Net::SSH is working on, or that an interruption left
+      # without their cleanup finished, each with the process ID of its
+      # ProxyCommand, or true without one. A connection isn't in here while one
+      # of our callbacks runs on it, as a callback may use the session.
+      @unsettled = {}.compare_by_identity
       # How the last callback ended: nil if it returned, the exception it
       # raised, or :jump if something else ended it, such as a throw
       @callback_exit = nil
@@ -99,19 +102,18 @@ module SSHake
     #
     # @return [void]
     def disconnect
-      unsettled = !@unsettled.nil?
-      release(@unsettled) if unsettled
-      return unsettled if @session.nil?
+      return false if @session.nil? && @unsettled.empty?
 
-      close_connection(@session)
+      @unsettled.dup.each_key { |connection| shut_down_and_raise_timeout(connection) }
+      close_connection(@session) unless @session.nil?
       true
     end
 
     # Kill the underlying connection, if there is one
     def kill!
-      # They differ when #connect replaced a connection that was never released
-      [@unsettled, @session].compact.uniq.each { |connection| shut_down_and_log(connection) }
-      @unsettled = nil
+      # The session's own connection may be one of the unsettled ones
+      [*@unsettled.keys, @session].compact.uniq.each { |connection| shut_down_and_log(connection) }
+      nil
     end
 
     # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
@@ -152,13 +154,13 @@ module SSHake
           # the exception that ended it, or :jump, as for @callback_exit
           ended = :jump
           @callback_exit = nil
-          @unsettled = connection
+          mark_unsettled(connection)
 
           Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
             channel = connection.open_channel do |ch|
               response.start_time = Time.now
 
-              add_callback(channel, :exec, command_to_execute) do |_, success|
+              add_callback(connection, channel, :exec, command_to_execute) do |_, success|
                 exec_request = :answered
                 unless waiting
                   # The command will never run, so nothing else ends its channel
@@ -177,7 +179,7 @@ module SSHake
                   ch.eof!
                 end
 
-                add_callback(ch, :on_data) do |_, data|
+                add_callback(connection, ch, :on_data) do |_, data|
                   next unless waiting
 
                   response.stdout += data
@@ -185,7 +187,7 @@ module SSHake
                   log_output_chunk(:stdout, data, options)
                 end
 
-                add_callback(ch, :on_extended_data) do |_, _, data|
+                add_callback(connection, ch, :on_extended_data) do |_, _, data|
                   next unless waiting
 
                   response.stderr += data.delete("\r")
@@ -203,19 +205,19 @@ module SSHake
                   end
                 end
 
-                add_callback(ch, :on_request, 'exit-status') do |_, data|
+                add_callback(connection, ch, :on_request, 'exit-status') do |_, data|
                   next unless waiting
 
                   response.exit_code = data.read_long&.to_i
                   log :info, 'Exited', exit_code: response.exit_code
                 end
 
-                add_callback(ch, :on_request, 'exit-signal') do |_, data|
+                add_callback(connection, ch, :on_request, 'exit-signal') do |_, data|
                   handle_exit_signal(response, data, options) if waiting
                 end
 
                 if options.file_to_stream
-                  add_callback(ch, :on_process) do |_, data|
+                  add_callback(connection, ch, :on_process) do |_, data|
                     next if ch.eof? || !waiting
 
                     if ch.output.length < 128 * 1024
@@ -255,8 +257,8 @@ module SSHake
             shut_down(connection)
           end
           response.finish_time = Time.now
-          # Last, so that an interruption of this cleanup leaves it set
-          @unsettled = nil
+          # Last, so that an interruption of this cleanup leaves it marked
+          @unsettled.delete(connection)
         end
       end
 
@@ -331,26 +333,31 @@ module SSHake
       Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
     end
 
-    # The connection to use next. One that an interruption left without its
+    # The connection to use next. Any that an interruption left without their
     # cleanup finished may be broken, or still have a command or its input
-    # queued, so it is released first and replaced.
+    # queued, so they are released first and replaced.
     def usable_connection
-      release(@unsettled) unless @unsettled.nil?
+      @unsettled.dup.each_key { |connection| release(connection) }
       connect unless connected?
       @session
     end
 
+    # Mark a connection as unsettled. Its ProxyCommand's process ID is noted
+    # now, as the pipe no longer tells it once it is closed.
+    def mark_unsettled(connection)
+      @unsettled[connection] ||= proxy_command_pid(connection) || true
+    end
+
     # Register a callback on a channel, or give it to a method that takes one
-    def add_callback(channel, method, *args, &block)
-      channel.public_send(method, *args) { |*given| run_callback { block.call(*given) } }
+    def add_callback(connection, channel, method, *args, &block)
+      channel.public_send(method, *args) { |*given| run_callback(connection) { block.call(*given) } }
     end
 
     # Run one of our callbacks, and note how it ends. Net::SSH has finished with
     # the packet by then, so the callback may use the session itself, and the
     # connection is still sound if an error or a throw ends the callback.
-    def run_callback
-      working = @unsettled
-      @unsettled = nil
+    def run_callback(connection)
+      working = @unsettled.delete(connection)
       ended = :jump
       result = yield
       ended = nil
@@ -359,12 +366,12 @@ module SSHake
       ended = e
       raise
     ensure
-      # First, and only plain assignments, so that nothing can interrupt them
-      unfinished = @unsettled
-      @unsettled = working
+      # First, and only plain reads and writes, so nothing can interrupt them
+      unfinished = @unsettled[connection]
+      @unsettled[connection] = working if working
       @callback_exit = ended
       # Left by a use of the session in the callback whose cleanup was skipped
-      release(unfinished, working) if unfinished
+      release(connection) if unfinished
     end
 
     # Whether Net::SSH can go on using the connection after a command. Anything
@@ -409,42 +416,45 @@ module SSHake
     # Close a connection cleanly, or shut it down if that fails, takes too long
     # or is interrupted. A caller's own timeout still reaches the caller.
     def close_connection(connection)
-      timeout = Class.new(CommandTimeout)
-      reaping_proxy_command(connection) do
-        @unsettled = connection
-        log :debug, 'Closing connection', id: @id, host: @host
-        Timeout.timeout(DISCONNECT_TIMEOUT, timeout) { connection.close }
+      limit = Class.new(CommandTimeout)
+      mark_unsettled(connection)
+      log :debug, 'Closing connection', id: @id, host: @host
+      begin
+        Timeout.timeout(DISCONNECT_TIMEOUT, limit) { connection.close }
         let_go_of(connection)
-        @unsettled = nil
+        @unsettled.delete(connection)
         log :debug, 'Connection closed', id: @id, host: @host
-      rescue timeout
+      rescue limit
         log :warn, 'Connection not closed in time, shutting it down', id: @id, host: @host
-        release(connection)
+        shut_down_and_raise_timeout(connection)
+      rescue Timeout::Error
+        raise
       rescue StandardError => e
-        release(connection)
-        raise if e.is_a?(Timeout::Error)
-
         log_error(e, 'Connection not closed')
-      ensure
-        # Interrupted, by an exception that isn't rescued above or by a throw
-        unless @unsettled.nil?
-          shut_down(connection)
-          @unsettled = nil
-        end
+        shut_down_and_raise_timeout(connection)
       end
+    ensure
+      # Still marked if something interrupted this
+      shut_down_and_log(connection) if @unsettled.key?(connection)
     end
 
-    # Shut a connection down and carry on without it, with the given connection
-    # as the unsettled one. Raises an error that the connection itself didn't
-    # cause, such as a caller's timeout, so that the caller doesn't carry on
-    # after its deadline.
-    def release(connection, unsettled = nil)
+    # Shut a connection down and carry on without it. Raises an error that the
+    # connection itself didn't cause, such as a caller's timeout, so that the
+    # caller doesn't carry on after its deadline.
+    def release(connection)
       error = shut_down(connection)
-      @unsettled = unsettled
       raise error unless error.nil? || dead_connection_error?(error)
     end
 
-    # Shut a connection down, logging an error instead of raising it
+    # Shut a connection down for #disconnect, which only a caller's timeout
+    # makes fail
+    def shut_down_and_raise_timeout(connection)
+      error = shut_down_and_log(connection)
+      raise error if error.is_a?(Timeout::Error)
+    end
+
+    # Shut a connection down, logging an error and returning it instead of
+    # raising it
     def shut_down_and_log(connection)
       log :debug, 'Attemping to shutdown', id: @id, host: @host
       error = shut_down(connection)
@@ -453,23 +463,29 @@ module SSHake
       else
         log :debug, 'Shutdown success', id: @id, host: @host
       end
+      error
     end
 
     # Close the socket of a connection that can't be closed cleanly, before
     # letting go of it, as nothing can close it after that. Nothing still queued
-    # is sent. A StandardError doesn't stop this, and is returned. The connection
-    # is left marked as unsettled for the caller to clear, so that if this is
-    # interrupted, the next use of the session finishes it.
+    # is sent. A StandardError doesn't stop this, and is returned. If this is
+    # interrupted, the connection stays marked as unsettled, so that the next
+    # use of the session finishes it.
     def shut_down(connection)
-      @unsettled = connection
+      mark_unsettled(connection)
       errors = []
-      reaping_proxy_command(connection) do
+      begin
         errors << error_from { close_socket(connection) { connection.transport.close } }
         errors << error_from { close_socket(connection) { connection.shutdown! } }
+      ensure
+        reap_proxy_command(connection)
       end
       let_go_of(connection)
+      @unsettled.delete(connection)
       errors.compact!
-      errors.find { |error| !dead_connection_error?(error) } || errors.first
+      # The one that matters most to the caller, which is a timeout of its own
+      errors.find { |error| error.is_a?(Timeout::Error) } ||
+        errors.find { |error| !dead_connection_error?(error) } || errors.first
     end
 
     # A callback may have replaced the connection with another one by now
@@ -510,17 +526,13 @@ module SSHake
       nil
     end
 
-    # Run a block that closes the connection, and don't leave the process of its
-    # ProxyCommand behind. If the wait for that process is interrupted, Ruby has
-    # already marked the pipe as closed, and no longer tells its process ID.
-    def reaping_proxy_command(connection)
-      pid = proxy_command_pid(connection)
-      yield
-    ensure
-      reap_proxy_command(pid) if pid && connection.transport.socket.closed?
-    end
-
-    def reap_proxy_command(pid)
+    # Don't leave the process of a ProxyCommand behind once its pipe is marked as
+    # closed. Ruby marks it before it waits for the process, so an interruption
+    # of that wait, in our own close or in one by Net::SSH, leaves it running.
+    def reap_proxy_command(connection)
+      pid = @unsettled[connection]
+      return unless pid.is_a?(Integer) && connection.transport.socket.closed?
+      # Only signal it while it is still our child
       return unless Process.wait(pid, Process::WNOHANG).nil?
 
       Process.kill('TERM', pid)
@@ -642,7 +654,7 @@ module SSHake
       connection = usable_connection
       begin
         answered = false
-        @unsettled = connection
+        mark_unsettled(connection)
         result = yield connection.sftp
         answered = true
         result
@@ -652,7 +664,7 @@ module SSHake
         raise
       ensure
         shut_down(connection) unless answered
-        @unsettled = nil
+        @unsettled.delete(connection)
       end
     end
 
