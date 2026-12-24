@@ -653,6 +653,27 @@ describe SSHake::Session, 'when shutting the connection down is interrupted' do
   end
 end
 
+describe SSHake::Session, 'on a direct connection' do
+  # Net::SSH copies the properties it is given, with their default value. A
+  # signal to process 0 would go to every process in this one's group.
+  it 'never signals a process, whatever the default value of its properties' do
+    fake = SSHakeSpecSupport::FakeSSHConnection
+    connection = fake.new([])
+    connection.properties = Hash.new(0)
+    connection.transport = fake::Transport.new(StringIO.new.tap(&:close))
+    allow(Net::SSH).to receive(:start).and_return(connection)
+    # Not passed on, so that a failure can't signal anything
+    [:wait, :kill, :detach].each { |method| allow(Process).to receive(method) }
+    session = described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: StringIO.new))
+    session.connect
+    session.kill!
+
+    [:wait, :kill, :detach].each { |method| expect(Process).not_to have_received(method) }
+    expect(connection.shut_down?).to be true
+    expect(session.connected?).to be false
+  end
+end
+
 describe SSHake::Session, 'when a callback is interrupted as it starts' do
   # Ruby can raise an interruption from Hash#delete once the key is gone, which
   # no other method boundary stands in for
@@ -793,22 +814,22 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
 
   # Its process ID may belong to another process once it has been collected
   {
-    'killed' => :kill!,
-    'closed' => :disconnect,
-    'been interrupted while killing' => :kill!
-  }.each do |action, method|
-    it "does not look for the process again once a callback has #{action} the connection" do
+    'killed the connection' => -> { session.kill! },
+    'disconnected' => -> { session.disconnect },
+    'closed the connection directly' => -> { proxy.close },
+    'been interrupted while killing the connection' => lambda do
+      # The first step after the process has been collected
+      allow(session).to receive(:let_go_of).and_raise(interrupt)
+      expect { session.kill! }.to raise_error(interrupt)
+      allow(session).to receive(:let_go_of).and_call_original
+    end
+  }.each do |action, close|
+    it "does not look for the process again once a callback has #{action}" do
       connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
-      allow(connection).to receive(:close) { proxy.close } if method == :disconnect
+      allow(connection).to receive(:close) { proxy.close }
       callback = proc do
-        # The first step after the process has been collected
-        allow(session).to receive(:let_go_of).and_raise(interrupt) if action.include?('interrupted')
-        begin
-          Process.kill('TERM', @pid)
-          session.public_send(method)
-        rescue interrupt
-          allow(session).to receive(:let_go_of).and_call_original
-        end
+        Process.kill('TERM', @pid)
+        instance_exec(&close)
         expect { Process.wait(@pid) }.to raise_error(Errno::ECHILD)
         allow(Process).to receive(:wait).and_call_original
         raise Timeout::Error
@@ -818,6 +839,21 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
       expect(Process).not_to have_received(:wait)
       expect(session.connected?).to be false
     end
+  end
+
+  # As when the server closes the connection right after the command
+  it 'does not look for the process again once Net::SSH has closed the connection during a command' do
+    close_pipe = lambda do |_|
+      Process.kill('TERM', @pid)
+      proxy.close
+    end
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, fake.exit_status(0), close_pipe, fake::CLOSE]
+    expect(Timeout.timeout(5) { session.execute('some-command') }.success?).to be true
+    allow(Process).to receive(:wait).and_call_original
+
+    session.kill!
+    expect(Process).not_to have_received(:wait)
+    expect(session.connected?).to be false
   end
 
   it 'ends the process when disconnecting takes too long' do

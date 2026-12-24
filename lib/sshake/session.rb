@@ -24,7 +24,8 @@ module SSHake
 
     # The property of a connection that holds the process ID of its
     # ProxyCommand. It is cleared once the process has ended, as another process
-    # can have the same ID after that.
+    # can have the same ID after that. Always set it before reading it, as the
+    # properties can be a hash from the caller that has a default value.
     PROXY_COMMAND_PID = :sshake_proxy_command_pid
     private_constant :PROXY_COMMAND_PID
 
@@ -350,8 +351,14 @@ module SSHake
     # Mark a connection as unsettled. Its ProxyCommand's process ID is noted
     # now, as the pipe no longer tells it once it is closed.
     def mark_unsettled(connection)
-      connection[PROXY_COMMAND_PID] ||= proxy_command_pid(connection)
+      note_proxy_command_pid(connection) unless @unsettled.key?(connection)
       @unsettled[connection] = true
+    end
+
+    # This also forgets the ID of a process that something else has ended, such
+    # as Net::SSH when the server closes the connection
+    def note_proxy_command_pid(connection)
+      connection.properties[PROXY_COMMAND_PID] = proxy_command_pid(connection)
     end
 
     # Register a callback on a channel, or give it to a method that takes one
@@ -378,8 +385,13 @@ module SSHake
       unfinished = @unsettled[connection]
       @unsettled[connection] = working if working
       @callback_exit = ended
-      # Left by a use of the session in the callback whose cleanup was skipped
-      release(connection) if unfinished
+      if unfinished
+        # Left by a use of the session in the callback whose cleanup was skipped
+        release(connection)
+      elsif working
+        # The callback may have closed the connection
+        note_proxy_command_pid(connection)
+      end
     end
 
     # Whether Net::SSH can go on using the connection after a command. Anything
@@ -429,8 +441,6 @@ module SSHake
       log :debug, 'Closing connection', id: @id, host: @host
       begin
         Timeout.timeout(DISCONNECT_TIMEOUT, limit) { connection.close }
-        # Closing the pipe of a ProxyCommand waited for its process
-        connection[PROXY_COMMAND_PID] = nil
         let_go_of(connection)
         @unsettled.delete(connection)
         log :debug, 'Connection closed', id: @id, host: @host
@@ -540,7 +550,7 @@ module SSHake
     # closed. Ruby marks it before it waits for the process, so an interruption
     # of that wait, in our own close or in one by Net::SSH, leaves it running.
     def reap_proxy_command(connection)
-      pid = connection[PROXY_COMMAND_PID]
+      pid = connection.properties[PROXY_COMMAND_PID]
       return unless pid && connection.transport.socket.closed?
 
       begin
@@ -553,7 +563,7 @@ module SSHake
         # It has already exited, and closing the pipe waited for it
         nil
       end
-      connection[PROXY_COMMAND_PID] = nil
+      connection.properties[PROXY_COMMAND_PID] = nil
     end
 
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without
