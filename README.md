@@ -140,7 +140,7 @@ When a command carries a secret, pass it to `redact` (`r.redact` in the block, o
 
 - the `Executing command` log line;
 - the signal name and error message in the `Exited` log line for a command ended by a signal;
-- `response.command`, where SSHake sets it (responses replayed from a recording or made by a mock carry no command);
+- `response.command`, where SSHake sets it (responses made by a mock carry no command);
 - the `SSHake::ExecutionError` message (the command, stderr and exit signal);
 - the error raised when the server refuses to run the command;
 - the `SSHake::Mock::UnsupportedCommandError` message;
@@ -204,6 +204,11 @@ A few notes about this:
 - YAML files containing the cached data will be saved to disk after each command is
   recorded. If you wish to clear the cache, just delete the appropriate file. Files
   are named based on the name of the block.
+
+- Commands that fail are recorded too. `raise_on_error`, whether set on the session or
+  for a command, applies to replayed responses in the same way as to new ones.
+
+- `write_data` and `connect` are not recorded, so they always use the server.
 
 - You cannot nest `SSHake.record` blocks.
 
