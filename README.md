@@ -66,6 +66,13 @@ session.execute("whoami", :sudo => true, :raise_on_error => true)
 session.execute("login --token s3cr3t-token", :redact => ["s3cr3t-token"])
 session.execute("cat key.pem", :log_output => false)
 
+# You can have every command on a session, including those run by
+# `write_data`, raise an error if it fails. Setting `raise_on_error`
+# for a command overrides the session's setting.
+session.raise_on_error = true
+session.execute("whoami", :timeout => 10)
+session.execute("test -e /etc/example", :raise_on_error => false)
+
 # You can also pass pre-made execution options to the command.
 execution_options = SSHake::ExecutionOptions.new do |r|
   r.sudo
