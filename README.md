@@ -205,8 +205,14 @@ A few notes about this:
   recorded. If you wish to clear the cache, just delete the appropriate file. Files
   are named based on the name of the block.
 
-- Commands that fail are recorded too. `raise_on_error`, whether set on the session or
-  for a command, applies to replayed responses in the same way as to new ones.
+- Commands that fail or time out are recorded too. `raise_on_error`, whether set on the
+  session or for a command, applies to replayed responses in the same way as to new
+  ones.
+
+- Running a command again replays its recorded response, even if it failed, so code that
+  retries a command until it succeeds won't reach the server again. The same goes for a
+  command that differs only in its redacted values, such as a login with another
+  password. To run a command again, remove it from the recording.
 
 - `write_data` and `connect` are not recorded, so they always use the server.
 

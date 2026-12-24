@@ -13,6 +13,23 @@ module SSHake
 
     extend Forwardable
 
+    # The options of a command, except that its failure is returned instead of
+    # raised. This isn't a copy, as the command's callbacks can change its
+    # options while it runs, such as to redact the rest of its output.
+    class NonRaisingOptions < ExecutionOptions
+
+      extend Forwardable
+
+      def_delegators :@options, *(ExecutionOptions.public_instance_methods(false) - [:raise_on_error, :raise_on_error?])
+
+      def initialize(options)
+        @options = options
+        @raise_on_error = false
+      end
+
+    end
+    private_constant :NonRaisingOptions
+
     attr_reader :recorder
     attr_reader :session
 
@@ -41,7 +58,10 @@ module SSHake
       if response
         response.command = options.redact(command_to_execute)
       else
-        response = @session.execute(commands, without_raising(options))
+        # A failure has to be returned to be recorded. An ExecutionError can't be
+        # rescued for this instead, as it may be from another command, run by one
+        # of this command's callbacks.
+        response = @session.execute(commands, NonRaisingOptions.new(options))
         record(command_to_execute, options, response)
       end
 
@@ -49,13 +69,6 @@ module SSHake
     end
 
     private
-
-    # A failure has to be returned to be recorded. An ExecutionError can't be
-    # rescued for this instead, as it may be from another command, run by one of
-    # this command's callbacks.
-    def without_raising(options)
-      options.dup.tap { |copy| copy.raise_on_error = false }
-    end
 
     def record(command, options, response)
       @recorder.record(command, response, options: options, connection: connection_hash)

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'stringio'
 require 'tmpdir'
 require 'spec_helper'
 require 'sshake/recorded_session'
@@ -65,6 +66,7 @@ describe SSHake::RecordedSession, 'without a server' do
         expect { recorded_session.execute('login s3cr3t-token', redact: 's3cr3t-token') }
           .to raise_error(SSHake::ExecutionError) { |e| error = e }
         expect(error.message).to eq 'Failed to execute command: login [FILTERED] (stderr: denied) (exit code: 1)'
+        expect(error.response.command).to eq 'login [FILTERED]'
         error.response.cached?
       end
 
@@ -135,6 +137,36 @@ describe SSHake::RecordedSession, 'without a server' do
     end
   end
 
+  context 'when an output callback changes the options' do
+    let(:log) { StringIO.new }
+    let(:klogger) { Klogger.new(:ssh, destination: log) }
+    let(:connection) do
+      fake.new([
+                 -> (ch) { ch.do_data('first') },
+                 -> (ch) { ch.do_data('s3cr3t-token') },
+                 -> (ch) { ch.do_extended_data(1, 's3cr3t-token') },
+                 fake.exit_status(1)
+               ])
+    end
+
+    {
+      'redact' => -> (options) { options.redact 's3cr3t-token' },
+      'dont_log_output' => :dont_log_output.to_proc
+    }.each do |name, change|
+      it "applies #{name} to the rest of the output" do
+        recorded_session.execute('login') { |r| r.stdout { change.call(r) } }
+        expect(log.string).to include('Executing command')
+        expect(log.string).not_to include('s3cr3t-token')
+      end
+    end
+
+    it 'applies raise_on_error to the command' do
+      expect { recorded_session.execute('login') { |r| r.stdout { r.raise_on_error } } }
+        .to raise_error(SSHake::ExecutionError)
+      expect(recorder.cache['login'].size).to eq 1
+    end
+  end
+
   context 'when used in place of the wrapped session' do
     it 'connects and disconnects the wrapped session' do
       [:disconnect, :kill!].each do |method|
@@ -143,6 +175,7 @@ describe SSHake::RecordedSession, 'without a server' do
         recorded_session.public_send(method)
         expect(recorded_session.connected?).to be false
         expect(session.connected?).to be false
+        expect(connection.shut_down?).to be(method == :kill!)
       end
     end
 
