@@ -841,19 +841,19 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
 
   it 'ends the process when the end of a callback and then the wait for the process are interrupted' do
     connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
-    allow(connection.transport).to receive(:close) { proxy.close }
+    wait_interrupt = Class.new(interrupt)
+    # Ruby marks the pipe as closed before it waits for the process
+    allow(connection.transport).to receive(:close) { Timeout.timeout(0.05, wait_interrupt) { proxy.close } }
+    # Nothing ends the process before its pipe is closed
+    allow(session).to receive(:close_socket).and_yield
     callback = proc do
       allow(session).to receive(:proxy_command_pid) do
         allow(session).to receive(:proxy_command_pid).and_call_original
-        # Ruby has marked the pipe as closed by then, and waits for the process
-        allow(proxy).to receive(:close).and_wrap_original do |close|
-          Timeout.timeout(0.05, interrupt) { close.call }
-        end
         raise interrupt
       end
     end
 
-    Timeout.timeout(5) { expect { session.execute('some-command', stdout: callback) }.to raise_error(interrupt) }
+    Timeout.timeout(5) { expect { session.execute('some-command', stdout: callback) }.to raise_error(wait_interrupt) }
     expect_process_ended
   end
 
