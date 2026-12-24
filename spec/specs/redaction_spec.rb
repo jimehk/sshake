@@ -208,6 +208,79 @@ describe SSHake::Redaction do
       end
     end
 
+    # Text in UTF-8 is matched on its bytes, and other text is converted first
+    [Encoding::UTF_8, Encoding::UTF_16LE].each do |encoding|
+      context "when secrets overlap in #{encoding} text" do
+        {
+          'replaces both' => ['a header:password123 b', %w[header:p password123], 'a [FILTERED] b'],
+          'replaces every copy of one that overlaps itself' => ['x ababab y', %w[abab], 'x [FILTERED] y'],
+          'replaces two joined by a third with one [FILTERED]' => ['x abcdefgh y', %w[abc cdef fgh], 'x [FILTERED] y'],
+          'keeps a [FILTERED] each for two that only touch' => ['x abcdef y', %w[abc def], 'x [FILTERED][FILTERED] y']
+        }.each do |name, (text, secrets, expected)|
+          it name do
+            expect(described_class.redact(text.encode(encoding), secrets)).to eq expected
+          end
+        end
+      end
+    end
+
+    it 'replaces overlapping secrets in a value labelled with the wrong encoding' do
+      # The first secret's first byte would join the character before it
+      value = 'あheader:password1 b'.dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, %w[header:p password1])).to eq 'あ[FILTERED] b'
+    end
+
+    # Windows-31J has two forms of Ⅰ, and only its text matches this one. The
+    # bytes of 淫 end inside it, so cutting there would leave Jpassword.
+    { 'valid' => ['', '∴'], 'invalid' => ["\x810".b, "\x810\x81\x88".b] }.each do |name, (prefix, first)|
+      it "does not cut a character that an overlapping secret ends inside, in #{name} text" do
+        value = (prefix + "\x81\x88\xFAJpassword".b).force_encoding(Encoding::Windows_31J)
+        expect(value.valid_encoding?).to be(name == 'valid')
+        expect(described_class.redact(value, [first, '淫', 'Ⅰpassword'])).to eq '[FILTERED]'
+      end
+    end
+
+    it 'replaces all of a secret when a shorter one is one byte of a character in it' do
+      # The second byte of this form of Ⅰ is J
+      value = "x \xFAJpassword y".dup.force_encoding(Encoding::Windows_31J)
+      expect(described_class.redact(value, %w[Ⅰpassword J])).to eq 'x [FILTERED] y'
+    end
+
+    it 'replaces all of a secret when a shorter one is a character without its last accent' do
+      value = "x \u00ea\u0301password y".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(value.encode(Encoding::UTF_8)).to eq "x \u1ebfpassword y"
+      expect(described_class.redact(value, %W[\u1ebfpassword \u00ea])).to eq 'x [FILTERED] y'
+    end
+
+    it 'keeps the text after overlapping secrets in a value labelled with the wrong encoding' do
+      # The first é is also valid GBK, but the text it is in is read as UTF-8
+      value = "echo startあ#{'é' * 6}あ one".dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, %w[startあ あé])).to eq 'echo [FILTERED]éééééあ one'
+    end
+
+    it 'keeps the text after overlapping secrets that split a character' do
+      # One secret ends halfway through the four bytes of the other, and the
+      # last two are converted to a single U+FFFD
+      value = "bb\x810\xBC7 one".dup.force_encoding(Encoding::GB18030)
+      expect(described_class.redact(value, ["bb\x810".b, "\x810\xBC7".b])).to eq '[FILTERED] one'
+    end
+
+    it 'keeps the text after a character made of nine bytes that are converted together' do
+      # The syllable \uac01 is three letters in UTF8-MAC
+      syllable = "\u1100\u1161\u11a8"
+      value = "echo #{syllable} sample\u0301 one".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(value.encode(Encoding::UTF_8)).to eq "echo \uac01 sampl\u00e9 one"
+      expect(described_class.redact(value, %w[sample one])).to eq "echo \uac01 [FILTERED]\u0301 [FILTERED]"
+
+      value = "echo start#{syllable} one".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(described_class.redact(value, %W[start t\u1100])).to eq 'echo [FILTERED] one'
+    end
+
+    it 'does not raise for an encoding that has no converter to UTF-8' do
+      value = "x \xE9 y".dup.force_encoding(Encoding::Windows_1258)
+      expect(described_class.redact(value, ["\xE9".b])).to eq 'x [FILTERED] y'
+    end
+
     it 'replaces a secret that starts inside a [FILTERED] already in the value' do
       expect(described_class.redact('note [FILTERED]sample', [']sample'])).to eq 'note [FILTERED[FILTERED]'
     end
