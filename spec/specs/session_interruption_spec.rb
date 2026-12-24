@@ -779,26 +779,45 @@ describe SSHake::Session, 'on a connection through a ProxyCommand' do
 
   # Net::SSH closes the pipe itself once the process has closed its output
   it 'ends the process when a command times out while Net::SSH waits for the process' do
-    connection.scripts[0] = [-> (_) { proxy.close }]
-    response = Timeout.timeout(5) { session.execute('some-command', timeout: 0.05) }
+    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }, -> (_) { proxy.close }]
+    output = +''
+    response = Timeout.timeout(5) do
+      session.execute('some-command', timeout: 0.05, stdout: -> (data) { output << data })
+    end
 
+    expect(output).to eq 'output'
     expect(response.timeout?).to be true
     expect(session.connected?).to be false
     expect_process_ended
   end
 
-  # Its process ID may belong to another process by then
-  it 'does not look for the process again once a callback has killed the connection' do
-    connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
-    callback = proc do
-      session.kill!
-      allow(Process).to receive(:wait).and_call_original
-      raise Timeout::Error
-    end
+  # Its process ID may belong to another process once it has been collected
+  {
+    'killed' => :kill!,
+    'closed' => :disconnect,
+    'been interrupted while killing' => :kill!
+  }.each do |action, method|
+    it "does not look for the process again once a callback has #{action} the connection" do
+      connection.scripts[0] = [fake::CONFIRM, fake::ACCEPT, -> (ch) { ch.do_data('output') }]
+      allow(connection).to receive(:close) { proxy.close } if method == :disconnect
+      callback = proc do
+        # The first step after the process has been collected
+        allow(session).to receive(:let_go_of).and_raise(interrupt) if action.include?('interrupted')
+        begin
+          Process.kill('TERM', @pid)
+          session.public_send(method)
+        rescue interrupt
+          allow(session).to receive(:let_go_of).and_call_original
+        end
+        expect { Process.wait(@pid) }.to raise_error(Errno::ECHILD)
+        allow(Process).to receive(:wait).and_call_original
+        raise Timeout::Error
+      end
 
-    expect(Timeout.timeout(5) { session.execute('some-command', stdout: callback) }.timeout?).to be true
-    expect(Process).not_to have_received(:wait)
-    expect_process_ended
+      expect(Timeout.timeout(5) { session.execute('some-command', stdout: callback) }.timeout?).to be true
+      expect(Process).not_to have_received(:wait)
+      expect(session.connected?).to be false
+    end
   end
 
   it 'ends the process when disconnecting takes too long' do

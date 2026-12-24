@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'forwardable'
 require 'net/ssh'
 
 module SSHakeSpecSupport
@@ -12,6 +13,8 @@ module SSHakeSpecSupport
   # This avoids requiring net/ssh/test, which permanently patches net-ssh
   # classes and would affect other specs running in the same process.
   class FakeSSHConnection
+
+    extend Forwardable
 
     Transport = Struct.new(:socket) do
       def close
@@ -39,7 +42,11 @@ module SSHakeSpecSupport
     attr_reader :channels, :options, :logger, :sent, :scripts
     attr_accessor :transport, :sftp
 
+    # Custom properties, as in Net::SSH
+    def_delegators :@properties, :[], :[]=
+
     def initialize(remote_steps)
+      @properties = {}
       @remote_steps = remote_steps
       @scripts = {}
       @steps = []

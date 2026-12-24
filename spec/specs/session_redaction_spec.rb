@@ -93,6 +93,15 @@ module SessionRedactionSpec
     def initialize(channels)
       @channels = channels.dup
       @transport = Transport.new
+      @properties = {}
+    end
+
+    def [](key)
+      @properties[key]
+    end
+
+    def []=(key, value)
+      @properties[key] = value
     end
 
     def open_channel(&block)

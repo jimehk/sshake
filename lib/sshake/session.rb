@@ -22,6 +22,12 @@ module SSHake
     DISCONNECT_TIMEOUT = 5
     private_constant :DISCONNECT_TIMEOUT
 
+    # The property of a connection that holds the process ID of its
+    # ProxyCommand. It is cleared once the process has ended, as another process
+    # can have the same ID after that.
+    PROXY_COMMAND_PID = :sshake_proxy_command_pid
+    private_constant :PROXY_COMMAND_PID
+
     # The errors that closing an already closed or broken connection raises.
     # Net::SSH may close the streams of a compressed connection twice.
     DEAD_CONNECTION_ERRORS = [IOError, SystemCallError, Net::SSH::Exception, Zlib::Error].freeze
@@ -58,9 +64,8 @@ module SSHake
       @session_options = options
       @session_options.delete(:klogger)
       # The connections Net::SSH is working on, or that an interruption left
-      # without their cleanup finished, each with the process ID of its
-      # ProxyCommand, or true without one. A connection isn't in here while one
-      # of our callbacks runs on it, as a callback may use the session.
+      # without their cleanup finished. A connection isn't in here while one of
+      # our callbacks runs on it, as a callback may use the session.
       @unsettled = {}.compare_by_identity
       # How the last callback ended: nil if it returned, the exception it
       # raised, or :jump if something else ended it, such as a throw
@@ -345,7 +350,8 @@ module SSHake
     # Mark a connection as unsettled. Its ProxyCommand's process ID is noted
     # now, as the pipe no longer tells it once it is closed.
     def mark_unsettled(connection)
-      @unsettled[connection] ||= proxy_command_pid(connection) || true
+      connection[PROXY_COMMAND_PID] ||= proxy_command_pid(connection)
+      @unsettled[connection] = true
     end
 
     # Register a callback on a channel, or give it to a method that takes one
@@ -372,14 +378,8 @@ module SSHake
       unfinished = @unsettled[connection]
       @unsettled[connection] = working if working
       @callback_exit = ended
-      if unfinished
-        # Left by a use of the session in the callback whose cleanup was skipped
-        release(connection)
-      elsif working
-        # The callback may have closed the connection and ended its ProxyCommand,
-        # and that process ID could be another process's by now
-        @unsettled[connection] = proxy_command_pid(connection) || true
-      end
+      # Left by a use of the session in the callback whose cleanup was skipped
+      release(connection) if unfinished
     end
 
     # Whether Net::SSH can go on using the connection after a command. Anything
@@ -429,6 +429,8 @@ module SSHake
       log :debug, 'Closing connection', id: @id, host: @host
       begin
         Timeout.timeout(DISCONNECT_TIMEOUT, limit) { connection.close }
+        # Closing the pipe of a ProxyCommand waited for its process
+        connection[PROXY_COMMAND_PID] = nil
         let_go_of(connection)
         @unsettled.delete(connection)
         log :debug, 'Connection closed', id: @id, host: @host
@@ -538,16 +540,20 @@ module SSHake
     # closed. Ruby marks it before it waits for the process, so an interruption
     # of that wait, in our own close or in one by Net::SSH, leaves it running.
     def reap_proxy_command(connection)
-      pid = @unsettled[connection]
-      return unless pid.is_a?(Integer) && connection.transport.socket.closed?
-      # Only signal it while it is still our child
-      return unless Process.wait(pid, Process::WNOHANG).nil?
+      pid = connection[PROXY_COMMAND_PID]
+      return unless pid && connection.transport.socket.closed?
 
-      Process.kill('TERM', pid)
-      Process.detach(pid)
-    rescue SystemCallError
-      # It has already exited, and closing the pipe waited for it
-      nil
+      begin
+        # Only signal it while it is still our child
+        if Process.wait(pid, Process::WNOHANG).nil?
+          Process.kill('TERM', pid)
+          Process.detach(pid)
+        end
+      rescue SystemCallError
+        # It has already exited, and closing the pipe waited for it
+        nil
+      end
+      connection[PROXY_COMMAND_PID] = nil
     end
 
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without

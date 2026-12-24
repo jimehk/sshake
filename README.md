@@ -118,7 +118,7 @@ If something outside SSHake interrupts a command or `write_data`, such as your o
 
 SSHake can't see when a callback uses `session.session` directly, so it doesn't notice if that use is interrupted. Call `session.kill!` afterwards if it may have been.
 
-If your own `Timeout.timeout(5)` ends `disconnect`, its `Timeout::Error` is raised. With a `StandardError` class of your own, as in `Timeout.timeout(5, SomeError)`, the error is only logged, as SSHake can't tell it from a failure to close the connection.
+If your own `Timeout.timeout(5)` ends `disconnect`, its `Timeout::Error` is raised. With your own `StandardError` class that isn't a `Timeout::Error`, as in `Timeout.timeout(5, SomeError)`, the error is only logged, as SSHake can't tell it from a failure to close the connection.
 
 A callback can run another command on the same session. Otherwise, use a session for one thing at a time: overlapping use of one session from several threads or fibers isn't supported. Give each its own session instead.
 
